@@ -110,7 +110,19 @@
   <section id="savepanel" class="panel hidden">
     <p class="step">③ 保存する</p>
     <div class="row">
-      <button id="save" class="primary">選んだものを保存</button>
+      <label>保存するもの <select id="target">
+        <option value="sel">選んだもの</option>
+        <option value="routes">系統の放送をすべて</option>
+        <option value="anas">文節をすべて</option>
+        <option value="both">系統の放送と文節をすべて</option>
+      </select></label>
+      <label>保存のしかた <select id="how">
+        <option value="zip">ZIP ファイルにまとめる</option>
+        <option value="dir" id="how-dir">フォルダに書き出す</option>
+      </select></label>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button id="save" class="primary">保存</button>
       <span id="savehint" class="muted"></span>
     </div>
     <div id="progwrap" class="hidden" style="margin-top:12px">
@@ -245,12 +257,25 @@ self.onmessage = async (ev) => {
     $('anas').innerHTML = visibleAnas().map((n) => `<tr data-name="${esc(n)}" class="${selectedA.has(n) ? 'sel' : ''}"><td><input type="checkbox" ${selectedA.has(n) ? 'checked' : ''} aria-label="選択"></td><td>${esc(n)}</td><td><button class="play">▶ 試聴</button></td></tr>`).join('');
     updateCounts();
   }
+  // 保存の対象: 系統（停留所のあるもの）と文節。「選んだもの」は両方のタブで選んだ分をまとめて保存する
+  const targets = () => {
+    const t = $('target').value, rs = gen().routes.filter((r) => r.stops);
+    return {
+      routes: t === 'sel' ? rs.filter((r) => selected.has(r.code)).map((r) => r.code) : (t === 'routes' || t === 'both') ? rs.map((r) => r.code) : [],
+      anas: t === 'sel' ? anaNames.filter((n) => selectedA.has(n)) : (t === 'anas' || t === 'both') ? [...anaNames] : [],
+    };
+  };
   function updateCounts() {
     $('selcount').textContent = `${selected.size} 本選択中`; $('selcounta').textContent = `${selectedA.size} 件選択中`;
-    const n = tab === 'routes' ? selected.size : selectedA.size;
+    if (!card) return;
+    const { routes, anas } = targets(), n = routes.length + anas.length;
     $('save').disabled = n === 0;
-    $('savehint').textContent = n === 0 ? '先に一覧から選んでください。' : (n === 1 ? 'WAV ファイルを1つ保存します。' : (window.showDirectoryPicker ? '保存先のフォルダを選ぶと、そこへまとめて書き出します。' : 'ZIP ファイルにまとめて保存します。'));
+    const what = [routes.length ? `系統の放送 ${routes.length} 本` : '', anas.length ? `文節 ${anas.length} 件` : ''].filter(Boolean).join('と');
+    $('savehint').textContent = n === 0 ? ($('target').value === 'sel' ? '先に一覧から選んでください（系統と文節の両方のタブで選べます）。' : '保存できるものがありません。')
+      : `${what}を${n === 1 && !($('withcsv').checked && routes.length) ? ' WAV ファイルで' : $('how').value === 'dir' ? '選んだフォルダに' : ' ZIP ファイルにまとめて'}保存します。` + (routes.length > 20 ? '　系統が多いと時間がかかります。' : '');
   }
+  if (!window.showDirectoryPicker) $('how-dir').remove();   // フォルダへの書き出しは Chrome・Edge だけ
+  ['target', 'how', 'withcsv'].forEach((id) => $(id).addEventListener('change', updateCounts));
   $('q').addEventListener('input', renderRoutes); $('qa').addEventListener('input', renderAnas);
   $('all').onclick = () => { visibleRoutes().forEach((r) => r.stops && selected.add(r.code)); renderRoutes(); };
   $('none').onclick = () => { selected.clear(); renderRoutes(); };
@@ -292,43 +317,47 @@ self.onmessage = async (ev) => {
 
   // ---------- saving ----------
   $('save').onclick = async () => {
-    const isRoutes = tab === 'routes';
-    const items = isRoutes ? gen().routes.filter((r) => selected.has(r.code)).map((r) => r.code) : [...selectedA];
-    if (!items.length) return;
-    const withCsv = isRoutes && $('withcsv').checked;
+    const { routes, anas } = targets(), total = routes.length + anas.length;
+    if (!total) return;
+    const withCsv = routes.length > 0 && $('withcsv').checked, both = routes.length > 0 && anas.length > 0;
+    const base = `${cardBase()}_${both ? '系統と文節' : routes.length ? '系統' : '文節'}`;
     let sink;
     try {
-      if (items.length === 1 && !withCsv) sink = new SingleSink();
-      else if (window.showDirectoryPicker) {
-        try { sink = new DirSink(await window.showDirectoryPicker({ mode: 'readwrite' })); }
-        catch (e) { if (e.name === 'AbortError') return; sink = new ZipSink(); }
-      } else sink = new ZipSink();
-    } catch (e) { sink = new ZipSink(); }
+      if (total === 1 && !withCsv) sink = new SingleSink();
+      else if ($('how').value === 'dir' && window.showDirectoryPicker) sink = new DirSink(await window.showDirectoryPicker({ mode: 'readwrite' }));
+      else sink = await ZipSink.open(base + '.zip');
+    } catch (e) { if (e.name === 'AbortError') return; sink = await ZipSink.open(null); }
     $('save').disabled = true; $('progwrap').classList.remove('hidden');
-    const index = [isRoutes ? ['系統ID', '系統名', '区間', '停留所数', '秒数', 'ファイル', '見つからない音声'] : [anaCol(), '秒数', 'ファイル']];
-    let failed = 0;
-    for (let i = 0; i < items.length; i++) {
-      const k = items[i];
-      $('prog').max = items.length; $('prog').value = i; $('progtext').textContent = `${i + 1} / ${items.length}　${isRoutes ? routeName(k) : k} を作っています…`;
-      try {
-        if (isRoutes) {
-          const r = await renderRoute(k), info = gen().routes.find((x) => x.code === k);
-          const base = `${k}_${safeName(info.name)}`;
-          await sink.add(base + '.wav', r.wav);
-          if (withCsv) await sink.add(base + '_timeline.csv', r.csv);
-          index.push([k, info.name, info.first ? `${info.first} → ${info.last}` : '', info.stops, r.seconds.toFixed(1), base + '.wav', (r.missing || []).join(' ')]);
-        } else {
-          const r = await callSafe({ type: 'ana', name: k });
-          await sink.add(safeName(k) + '.wav', r.wav); index.push([k, r.seconds.toFixed(3), safeName(k) + '.wav']);
-        }
-      } catch (e) { failed++; index.push([k, `失敗: ${e.message}`]); }
-    }
-    if (items.length > 1 || withCsv) await sink.add('一覧.csv', csvBytes(index));
-    $('prog').value = items.length; $('progtext').textContent = '保存しています…';
+    const dirR = both ? '系統/' : '', dirA = both ? '文節/' : '';
+    const indexR = [['系統ID', '系統名', '区間', '停留所数', '秒数', 'ファイル', '見つからない音声']], indexA = [[anaCol(), '秒数', 'ファイル']];
+    const used = new Set(), uniq = (n) => { let x = n, i = 2; while (used.has(x)) x = n.replace(/(\.[^.]+)$/, `_${i++}$1`); used.add(x); return x; };
+    let failed = 0, done = 0;
+    const step = (label) => { $('prog').max = total; $('prog').value = done; $('progtext').textContent = `${done + 1} / ${total}　${label} を作っています…`; };
     try {
-      await sink.finish(isRoutes ? `${cardBase()}_系統` : `${cardBase()}_文節`);
-      $('progtext').textContent = `完了しました（${items.length - failed} 件${failed ? `、失敗 ${failed} 件` : ''}）。${sink.doneText || ''}`;
-    } catch (e) { $('progtext').textContent = `保存できませんでした: ${e.message}`; }
+      for (const k of routes) {
+        const info = gen().routes.find((x) => x.code === k); step(info.name || k);
+        try {
+          const r = await renderRoute(k), name = uniq(`${dirR}${k}_${safeName(info.name)}.wav`);
+          await sink.add(name, r.wav);
+          if (withCsv) await sink.add(uniq(name.replace(/\.wav$/, '_timeline.csv')), r.csv);
+          indexR.push([k, info.name, info.first ? `${info.first} → ${info.last}` : '', info.stops, r.seconds.toFixed(1), name.slice(dirR.length), (r.missing || []).join(' ')]);
+        } catch (e) { failed++; indexR.push([k, info.name, `失敗: ${e.message}`]); }
+        done++;
+      }
+      for (const k of anas) {
+        step(k);
+        try { const r = await callSafe({ type: 'ana', name: k }), name = uniq(`${dirA}${safeName(k)}.wav`); await sink.add(name, r.wav); indexA.push([k, r.seconds.toFixed(3), name.slice(dirA.length)]); }
+        catch (e) { failed++; indexA.push([k, `失敗: ${e.message}`]); }
+        done++;
+      }
+      if (total > 1 || withCsv) {
+        if (routes.length) await sink.add(`${dirR}一覧.csv`, csvBytes(indexR));
+        if (anas.length) await sink.add(`${dirA}一覧.csv`, csvBytes(indexA));
+      }
+      $('prog').value = total; $('progtext').textContent = '保存しています…';
+      await sink.finish(base);
+      $('progtext').textContent = `完了しました（${total - failed} 件${failed ? `、失敗 ${failed} 件` : ''}）。${sink.doneText || ''}`;
+    } catch (e) { if (sink.abort) await sink.abort(); $('progtext').textContent = `保存できませんでした: ${e.message}`; }
     $('save').disabled = false;
   };
   const csvBytes = (rows) => new TextEncoder().encode('﻿' + rows.map((r) => r.map((x) => { x = String(x ?? ''); return /[",\n]/.test(x) ? `"${x.replace(/"/g, '""')}"` : x; }).join(',')).join('\r\n') + '\r\n');
@@ -337,32 +366,48 @@ self.onmessage = async (ev) => {
   class SingleSink { add(name, data) { this.name = name; this.data = data; } finish() { download(new Blob([this.data], { type: 'audio/wav' }), this.name); this.doneText = 'ブラウザのダウンロードフォルダを確認してください。'; } }
   class DirSink {
     constructor(dir) { this.dir = dir; }
-    async add(name, data) { const fh = await this.dir.getFileHandle(name, { create: true }); const w = await fh.createWritable(); await w.write(data); await w.close(); }
+    async add(name, data) {
+      let d = this.dir; const parts = name.split('/'); for (const p of parts.slice(0, -1)) d = await d.getDirectoryHandle(p, { create: true });
+      const fh = await d.getFileHandle(parts.pop(), { create: true }); const w = await fh.createWritable(); await w.write(data); await w.close();
+    }
     finish() { this.doneText = `選んだフォルダ「${this.dir.name}」に保存しました。`; }
   }
   // 無圧縮 ZIP（WAV はほとんど縮まないので圧縮しない）。ファイル名は UTF-8。
   const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
   const crc32 = (u8) => { let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = CRC[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+  // ZIP は先頭から順に書けるので、Chrome・Edge では保存先のファイルへ直接書き込む（何時間分の系統でもメモリに溜めない）。
+  // ほかのブラウザでは作ったものをためておき、最後にダウンロードする。
   class ZipSink {
-    constructor() { this.parts = []; this.central = []; this.offset = 0; this.count = 0; }
-    add(name, data) {
+    static async open(suggested) {
+      const z = new ZipSink();
+      if (suggested && window.showSaveFilePicker) {
+        const fh = await window.showSaveFilePicker({ suggestedName: suggested, types: [{ description: 'ZIP ファイル', accept: { 'application/zip': ['.zip'] } }] });
+        z.out = await fh.createWritable(); z.fileName = fh.name;
+      }
+      return z;
+    }
+    constructor() { this.parts = []; this.central = []; this.offset = 0; this.count = 0; this.out = null; }
+    async put(...chunks) { if (this.out) { for (const c of chunks) await this.out.write(c); } else this.parts.push(...chunks.map((c) => c instanceof Uint8Array && c.length > 65536 ? new Blob([c]) : c)); }
+    async add(name, data) {
       const nb = new TextEncoder().encode(name), crc = crc32(data), size = data.length;
+      if (this.offset + 30 + nb.length + size > 0xFFFFFFFF || this.count >= 0xFFFF) throw new Error('ZIP の上限（4GB・65535 件）を超えます。何回かに分けて保存してください。');
       const d = new Date(), dt = ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)), dd = (((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate());
       const h = new DataView(new ArrayBuffer(30));
       [[0, 0x04034b50, 4], [4, 20, 2], [6, 0x0800, 2], [8, 0, 2], [10, dt, 2], [12, dd, 2], [14, crc, 4], [18, size, 4], [22, size, 4], [26, nb.length, 2], [28, 0, 2]].forEach(([o, v, n]) => n === 4 ? h.setUint32(o, v, true) : h.setUint16(o, v, true));
       const c = new DataView(new ArrayBuffer(46));
       [[0, 0x02014b50, 4], [4, 20, 2], [6, 20, 2], [8, 0x0800, 2], [10, 0, 2], [12, dt, 2], [14, dd, 2], [16, crc, 4], [20, size, 4], [24, size, 4], [28, nb.length, 2], [30, 0, 2], [32, 0, 2], [34, 0, 2], [36, 0, 2], [38, 0, 4], [42, this.offset, 4]].forEach(([o, v, n]) => n === 4 ? c.setUint32(o, v, true) : c.setUint16(o, v, true));
-      this.parts.push(h, nb, new Blob([data])); this.central.push(c, nb);
+      await this.put(h, nb, data); this.central.push(c, nb);
       this.offset += 30 + nb.length + size; this.count++;
-      if (this.offset > 0xFFFFFFFF) throw new Error('ZIP が 4GB を超えます。数回に分けて保存してください。');
     }
-    finish(base) {
+    async finish(base) {
       const cdSize = this.central.reduce((s, p) => s + (p.byteLength ?? p.length), 0);
       const e = new DataView(new ArrayBuffer(22));
       [[0, 0x06054b50, 4], [4, 0, 2], [6, 0, 2], [8, this.count, 2], [10, this.count, 2], [12, cdSize, 4], [16, this.offset, 4], [20, 0, 2]].forEach(([o, v, n]) => n === 4 ? e.setUint32(o, v, true) : e.setUint16(o, v, true));
+      if (this.out) { for (const p of [...this.central, e]) await this.out.write(p); await this.out.close(); this.doneText = `「${this.fileName}」に保存しました。`; return; }
       download(new Blob([...this.parts, ...this.central, e], { type: 'application/zip' }), base + '.zip');
       this.doneText = 'ブラウザのダウンロードフォルダに ZIP ファイルを保存しました。';
     }
+    async abort() { if (this.out) { try { await this.out.abort(); } catch (e) {} } }
   }
 })();
 </script>
